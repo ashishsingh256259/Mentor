@@ -1171,7 +1171,7 @@ function PageTaskTracker({ user, setUser, selectedCareerPath }) {
 
   function toggleManual(taskId) {
     const newDone = manualDone.includes(taskId) ? manualDone.filter(t => t !== taskId) : [...manualDone, taskId];
-    setUser(u=>({...u,manualTasks:{[todayKey]:newDone}}));
+    setUser(u=>({...u,manualTasks:Object.fromEntries(Object.entries({...u.manualTasks,[todayKey]:newDone}).slice(-30))}));
   }
 
   const tasks = autoTasks.map(t => ({
@@ -3447,6 +3447,7 @@ export default function App() {
   },[cacheSession,syncProfile]);
   useEffect(()=>{
     let active=true;
+    for(const key of ["forge_jwt","forgeUser","forge_industry_jwt"]){try{localStorage.removeItem(key);}catch{}}
     const startup=setTimeout(()=>{if(active&&!sessionRef.current){setAuthLoading(false);setSessionError("Session check is taking longer than expected. Retry or sign in again.");}},8000);
     const unsubscribe=onAuthStateChanged(auth,account=>{
       if(!active)return;
