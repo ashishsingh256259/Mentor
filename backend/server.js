@@ -17,7 +17,8 @@ const app = express();
 
 const mongoose = require("mongoose");
 
-mongoose.connect(process.env.MONGO_URI)
+mongoose.set('bufferCommands', false);
+mongoose.connect(process.env.MONGO_URI, {serverSelectionTimeoutMS:8000})
   .then(() => console.log("MongoDB Connected ✅"))
   .catch(err => console.log("Mongo Error ❌", err));
 
@@ -41,66 +42,39 @@ app.get("/", (req, res) => {
   res.send("Backend working ✅");
 });
 
-// SAVE USER ROUTE
-app.post("/api/save-user", requireFirebase, async (req, res) => {
-  try {
-    const { name, photo, onboardingCompleted, preferences } = req.body;
-    const email = req.identity.email;
-
-    if (!name || !email) {
-      return res.status(400).json({ success: false, error: "Name and email are required" });
+// UID-bound profiles. Legacy email records are linked only after Firebase verification.
+const { profileUpdate } = require("./profileUpdate");
+async function ensureProfile(identity, name, photo) {
+  let user=await User.findOne({firebaseUid:identity.uid});
+  if(user)return user;
+  const email=identity.email;
+  user=await User.findOneAndUpdate({email,firebaseUid:{$exists:false}},{$set:{firebaseUid:identity.uid}},{new:true});
+  if(user)return user;
+  try{
+    return await User.create({firebaseUid:identity.uid,email,name:String(name||email.split("@")[0]).slice(0,120),photo:typeof photo==="string"?photo.slice(0,2048):"",role:"student",onboardingCompleted:false,preferences:{}});
+  }catch(error){
+    if(error.code===11000){
+      user=await User.findOne({firebaseUid:identity.uid});
+      if(user)return user;
+      const conflict=new Error("Profile identity conflict");conflict.status=409;throw conflict;
     }
-
-    let user = await User.findOne({ email });
-
-    if (user) {
-      let updated = false;
-      if (onboardingCompleted !== undefined) {
-        user.onboardingCompleted = onboardingCompleted;
-        updated = true;
-      }
-      if (preferences !== undefined) {
-        user.preferences = preferences;
-        updated = true;
-      }
-      if (photo && photo !== user.photo) {
-        user.photo = photo;
-        updated = true;
-      }
-      
-      if (updated) {
-        await user.save();
-      }
-
-      return res.status(200).json({
-        success: true,
-        message: "User already exists",
-        user
-      });
-    }
-
-    user = new User({
-      name,
-      email,
-      photo,
-      role: "student",
-      onboardingCompleted: onboardingCompleted || false,
-      preferences: preferences || {}
-    });
-
-    await user.save();
-
-    return res.status(201).json({
-      success: true,
-      message: "User saved successfully",
-      user
-    });
-  } catch (error) {
-    console.error("Save User Error:", error);
-    return res.status(500).json({
-      success: false,
-      error: "Unable to save profile"
-    });
+    throw error;
+  }
+}
+app.post("/api/save-user",requireFirebase,async(req,res)=>{
+  if(mongoose.connection.readyState!==1)return res.status(503).json({success:false,error:"Profile database unavailable. Retry shortly."});
+  try{
+    const {name,photo,onboardingCompleted,preferences}=req.body||{};
+    let set;
+    try{set=profileUpdate(preferences);}catch{return res.status(400).json({success:false,error:"Invalid profile preferences"});}
+    if(onboardingCompleted===true)set.onboardingCompleted=true;
+    const current=await ensureProfile(req.identity,name,photo);
+    // Patch only explicitly supplied fields; never replace the entire preferences document.
+    const user=Object.keys(set).length?await User.findOneAndUpdate({_id:current._id,firebaseUid:req.identity.uid},{$set:set},{new:true}):current;
+    return res.json({success:true,user});
+  }catch(error){
+    console.error("Profile operation failed:",error.name);
+    return res.status(error.status||503).json({success:false,error:error.status===409?"Profile identity conflict. Contact support.":"Unable to sync profile. Retry shortly."});
   }
 });
 
