@@ -24,3 +24,7 @@ Free: 5 AI requests/day. Pro: 100/day. All AI tools share the UTC daily quota. P
 ## Verification
 
 Run `node --test backend/tests/*.test.cjs` and `npm run build`. CI checks syntax, billing policy and frontend build. Before production: verify Firebase sign-up/login, cross-account access, quota concurrency, MongoDB indexes, Razorpay test checkout and retry/refund/reconciliation flows; configure CORS and monitoring. The prototype is not a production billing service yet.
+
+## Session & learning progress
+Firebase is the sole authentication source. Verified returning users may open their UID-scoped cached dashboard while the profile backend reconnects. New devices must restore the cloud profile before starting onboarding. Progress changes are cached on this browser and retried against the authenticated versioned profile endpoint; the server patches only explicit learning fields. Unsynced edits on the same field from multiple devices can still conflict (last accepted write wins). Do not clear site storage before synchronization. Legacy email records are linked to the first verified Firebase UID; no database records are deleted. Older already-lost progress cannot be guaranteed recoverable. Industry workspace and its job listings remain a local demo, not a server-authorized recruiter portal.
+The Render free backend can sleep when idle; first cloud requests may still have cold-start latency. The frontend has bounded requests, retry controls and a separate restore screen. Live login and cross-device data persistence require authenticated acceptance testing.
