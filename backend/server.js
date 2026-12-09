@@ -61,7 +61,7 @@ async function ensureProfile(identity, name, photo) {
     throw error;
   }
 }
-app.post("/api/save-user",requireFirebase,async(req,res)=>{
+app.post(["/api/save-user","/api/profile/sync"],requireFirebase,async(req,res)=>{
   if(mongoose.connection.readyState!==1)return res.status(503).json({success:false,error:"Profile database unavailable. Retry shortly."});
   try{
     const {name,photo,onboardingCompleted,preferences}=req.body||{};
@@ -69,6 +69,7 @@ app.post("/api/save-user",requireFirebase,async(req,res)=>{
     try{set=profileUpdate(preferences);}catch{return res.status(400).json({success:false,error:"Invalid profile preferences"});}
     if(onboardingCompleted===true)set.onboardingCompleted=true;
     const current=await ensureProfile(req.identity,name,photo);
+    if(current.preferences===null)await User.updateOne({_id:current._id,preferences:null},{$set:{preferences:{}}});
     // Patch only explicitly supplied fields; never replace the entire preferences document.
     const user=Object.keys(set).length?await User.findOneAndUpdate({_id:current._id,firebaseUid:req.identity.uid},{$set:set},{new:true}):current;
     return res.json({success:true,user});
