@@ -3416,7 +3416,7 @@ export default function App() {
       const patch={...session.pending};
       const body={name:account.displayName||account.email?.split("@")[0]||"Student",photo:account.photoURL||""};
       if(Object.keys(patch).length){body.preferences=patch;if(completeProfile(session.profile))body.onboardingCompleted=true;}
-      const response=await authenticatedProfileFetch(`${API}/api/save-user`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+      const response=await authenticatedProfileFetch(`${API}/api/profile/sync`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
       const data=await bounded(response.json(),5000);
       if(!response.ok||!data.success||!data.user)throw new Error(data.error||"Profile service unavailable");
       if(sessionRef.current!==session||auth.currentUser?.uid!==account.uid)return;
