@@ -1,19 +1,22 @@
 
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { auth } from "./firebase";
-import { GoogleAuthProvider, signInWithPopup, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendEmailVerification, onAuthStateChanged, signOut } from "firebase/auth";
+import { GoogleAuthProvider, signInWithPopup, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendEmailVerification, onAuthStateChanged, signOut, updateProfile, sendPasswordResetEmail } from "firebase/auth";
 import { useNavigate, Routes, Route } from "react-router-dom";
+import { profilePatch, readProfile, writeJSON, readJSON, profileKey, industryKey, serverProfile, completeProfile, bounded } from "./profileStore";
 
 // Set API base from env or fallback
 const API = process.env.REACT_APP_API_URL || "https://mentor-w7xg.onrender.com";
 
-async function authenticatedProfileFetch(url, options) {
+async function authenticatedProfileFetch(url, options={}) {
   const user = auth.currentUser;
   if (!user) throw new Error("Sign in required");
-  const token = await user.getIdToken();
-  return fetch(url, { ...options, headers: { ...options.headers, Authorization: `Bearer ${token}` } });
+  const token = await bounded(user.getIdToken(),8000);
+  if(auth.currentUser?.uid!==user.uid)throw new Error("Session changed");
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),15000);
+  try{return await fetch(url,{...options,signal:controller.signal,headers:{...options.headers,Authorization:`Bearer ${token}`}});}finally{clearTimeout(timeout);}
 }
-
 
 // ─── GLOBAL CSS ──────────────────────────────────────────────────────────────
 
@@ -1164,14 +1167,11 @@ function PageTaskTracker({ user, setUser, selectedCareerPath }) {
     },
   ];
 
-  const [manualDone, setManualDone] = useState(() => {
-    const saved = localStorage.getItem ? localStorage.getItem(`tasks_${todayKey}`) : null;
-    return saved ? JSON.parse(saved) : [];
-  });
+  const manualDone = user.manualTasks?.[todayKey] || [];
 
   function toggleManual(taskId) {
     const newDone = manualDone.includes(taskId) ? manualDone.filter(t => t !== taskId) : [...manualDone, taskId];
-    setManualDone(newDone);
+    setUser(u=>({...u,manualTasks:Object.fromEntries(Object.entries({...u.manualTasks,[todayKey]:newDone}).slice(-30))}));
   }
 
   const tasks = autoTasks.map(t => ({
@@ -2559,7 +2559,7 @@ function UpgradeModal({ onClose, onUpgrade }) {
 }
 
 // ─── AUTHENTICATION (LOGIN & REGISTER) ────────────────────────────────────────
-function PageAuth({ onAuthSuccess, onIndustryAuthSuccess }) {
+function PageAuth({ onIndustryAuthSuccess }) {
   const navigate = useNavigate();
   const [isLogin, setIsLogin] = useState(true);
   const [userType, setUserType] = useState("student"); // "student" or "industry"
@@ -2575,66 +2575,17 @@ function PageAuth({ onAuthSuccess, onIndustryAuthSuccess }) {
   const provider = new GoogleAuthProvider();
 
   const login = async () => {
-    try {
-      const result = await signInWithPopup(auth, provider);
-
-      console.log(result.user);
-
-      // Save user to MongoDB
-      try {
-        const res = await authenticatedProfileFetch(`${API}/api/save-user`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            name: result.user.displayName || "Google User",
-            email: result.user.email,
-            photo: result.user.photoURL || "",
-            role: "student",
-          }),
-        });
-        const data = await res.json();
-        
-        localStorage.setItem("forgeUser", JSON.stringify(result.user));
-        const mockToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.mockToken";
-        localStorage.setItem("forge_jwt", mockToken);
-
-        const profileData = data.success && data.user ? {
-          name: data.user.name,
-          email: data.user.email,
-          planType: "free",
-          ...(data.user.preferences || {})
-        } : { name: result.user.displayName || "Google User", email: result.user.email, planType: "free" };
-        
-        localStorage.setItem("forge_user_profile", JSON.stringify(profileData));
-
-        alert("Login Successful");
-
-        onAuthSuccess(profileData, !!data.user?.onboardingCompleted);
-        navigate("/");
-        return;
-      } catch (err) {
-        console.error("Failed to save user to backend", err);
+    if(loading)return;
+    setLoading(true);
+    try{
+      const result=await signInWithPopup(auth,provider);
+      if(!result.user.emailVerified){await signOut(auth);throw new Error("Verify your email first.");}
+      // The Firebase observer is the single student session restoration path.
+      if(userType==="industry"){
+        onIndustryAuthSuccess({companyName:companyName||result.user.displayName||"Local company",industryType,companySize,contactEmail:result.user.email,userType:"industry"});
       }
-
-      localStorage.setItem("forgeUser", JSON.stringify(result.user));
-
-      // Setup state for the existing dashboard logic
-      const mockToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.mockToken";
-      localStorage.setItem("forge_jwt", mockToken);
-      const mockProfile = { name: result.user.displayName || "Google User", email: result.user.email, planType: "free" };
-      localStorage.setItem("forge_user_profile", JSON.stringify(mockProfile));
-
-      alert("Login Successful");
-
-      onAuthSuccess(mockProfile, true);
       navigate("/");
-
-    } catch (err) {
-      console.error(err);
-      alert("Login Failed");
-    }
+    }catch(err){alert(err.message||"Google sign-in failed.");}finally{setLoading(false);}
   };
 
   async function handleSubmit(e) {
@@ -2686,88 +2637,16 @@ function PageAuth({ onAuthSuccess, onIndustryAuthSuccess }) {
 
       const firebaseUser = userCredential.user;
       if (!firebaseUser.emailVerified) {
-        if (!isLogin) await sendEmailVerification(firebaseUser);
+        if (!isLogin) { if(name.trim()) await updateProfile(firebaseUser,{displayName:name.trim()}); await sendEmailVerification(firebaseUser); }
         await signOut(auth);
         alert("Verify your email before signing in. Check your inbox.");
         return;
       }
 
-      // Save user to MongoDB securely
-      if (userType === "student") {
-        try {
-          const res = await authenticatedProfileFetch(`${API}/api/save-user`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              name: isLogin ? (firebaseUser.displayName || email.split("@")[0]) : name,
-              email: firebaseUser.email,
-              photo: firebaseUser.photoURL || "",
-              role: "student",
-            }),
-          });
-          const data = await res.json();
-          
-          localStorage.setItem("forgeUser", JSON.stringify(firebaseUser));
-          const mockToken = firebaseUser.accessToken || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.mockToken";
-          localStorage.setItem("forge_jwt", mockToken);
-
-          const profileData = data.success && data.user ? {
-            name: data.user.name,
-            email: data.user.email,
-            planType: "free",
-            ...(data.user.preferences || {})
-          } : { name: isLogin ? (firebaseUser.displayName || email.split("@")[0]) : name, email: firebaseUser.email, planType: "free" };
-          
-          localStorage.setItem("forge_user_profile", JSON.stringify(profileData));
-          
-          alert(isLogin ? "Login Successful" : "Signup Successful");
-          
-          onAuthSuccess(profileData, !!data.user?.onboardingCompleted);
-          navigate("/");
-          return;
-        } catch (err) {
-          console.error("Failed to save user to backend", err);
-        }
+      if(userType==="industry"){
+        onIndustryAuthSuccess({companyName,industryType,companySize,contactEmail:firebaseUser.email,userType:"industry"});
       }
-
-      localStorage.setItem("forgeUser", JSON.stringify(firebaseUser));
-
-      // Setup state for the existing dashboard logic
-      if (userType === "student") {
-        const mockToken = firebaseUser.accessToken || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.mockToken";
-        localStorage.setItem("forge_jwt", mockToken);
-
-        const mockUserProfile = {
-          name: isLogin ? (firebaseUser.displayName || email.split("@")[0]) : name,
-          email: firebaseUser.email,
-          planType: "free"
-        };
-        const savedProfile = localStorage.getItem("forge_user_profile");
-
-        if (!isLogin) {
-          localStorage.setItem("forge_user_profile", JSON.stringify(mockUserProfile));
-          onAuthSuccess(mockUserProfile, false);
-        } else {
-          onAuthSuccess(savedProfile ? JSON.parse(savedProfile) : mockUserProfile, !!savedProfile);
-        }
-      } else {
-        const mockToken = firebaseUser.accessToken || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.industryToken";
-        localStorage.setItem("forge_industry_jwt", mockToken);
-
-        const industryProfile = {
-          companyName,
-          industryType,
-          companySize,
-          contactEmail: firebaseUser.email,
-          userType: "industry"
-        };
-        localStorage.setItem("forge_industry_profile", JSON.stringify(industryProfile));
-        onIndustryAuthSuccess(industryProfile);
-      }
-
-      alert(isLogin ? "Login Successful" : "Signup Successful");
       navigate("/");
-
     } catch (err) {
       console.error("Firebase Auth Error:", err);
       
@@ -2896,7 +2775,8 @@ function PageAuth({ onAuthSuccess, onIndustryAuthSuccess }) {
           <div style={{ flex: 1, height: 1, background: "var(--border)" }} />
         </div>
 
-        <button className="btn-ghost" onClick={login} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 10 }}>
+        {isLogin&&<button type="button" className="btn-ghost" style={{width:"100%",marginBottom:10}} disabled={loading} onClick={async()=>{if(!email.trim()){alert("Enter your email address first.");return;}try{await sendPasswordResetEmail(auth,email.trim());alert("If the account exists, a reset link will be sent.");}catch{alert("Unable to request reset. Please try again.");}}}>Forgot password?</button>}
+        <button className="btn-ghost" disabled={loading} onClick={login} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 10 }}>
           <span style={{ fontSize: 18 }}>G</span> Continue with Google
         </button>
 
@@ -3501,9 +3381,11 @@ function IndustryApp({ industryUser, onLogout }) {
 export default function App() {
   const navigate = useNavigate();
   const [view, setView] = useState("auth"); // auth | onboarding | app | industry-app
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
-  const [user, setUser] = useState(null);
+  const [user, setUserState] = useState(null);
+  const [syncStatus,setSyncStatus]=useState("idle");
+  const [sessionError,setSessionError]=useState("");
+  const sessionRef=useRef(null);
   const [industryUser, setIndustryUser] = useState(null);
   const [selectedCareerPath, setSelectedCareerPath] = useState(null);
   const [page, setPage] = useState("dashboard");
@@ -3517,168 +3399,101 @@ export default function App() {
     return () => { active = false; };
   }, [user?.email]);
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      const industryToken = localStorage.getItem("forge_industry_jwt");
-      const industryProfile = localStorage.getItem("forge_industry_profile");
-
-      if (industryToken && industryProfile) {
-        setIndustryUser(JSON.parse(industryProfile));
-        setView("industry-app");
-        setAuthLoading(false);
-        if (window.location.pathname === "/login" || window.location.pathname === "/auth") {
-          navigate("/");
-        }
-        return;
+  const showProfile=useCallback((session,profile)=>{
+    if(sessionRef.current!==session||auth.currentUser?.uid!==session.account.uid)return;
+    session.profile=profile;setUserState(profile);setSelectedCareerPath(completeProfile(profile)?profile.targetRole:null);
+    setView(completeProfile(profile)?"app":"onboarding");setAuthLoading(false);
+  },[]);
+  const cacheSession=useCallback(session=>{
+    const saved=writeJSON(profileKey(session.account.uid),{profile:session.profile,pending:session.pending});
+    return saved;
+  },[]);
+  const syncProfile=useCallback(async session=>{
+    if(!session||session.busy||sessionRef.current!==session||auth.currentUser?.uid!==session.account.uid)return;
+    session.busy=true;setSyncStatus("syncing");setSessionError("");
+    const account=session.account;
+    try{
+      const patch={...session.pending};
+      const body={name:account.displayName||account.email?.split("@")[0]||"Student",photo:account.photoURL||""};
+      if(Object.keys(patch).length){body.preferences=patch;if(completeProfile(session.profile))body.onboardingCompleted=true;}
+      const response=await authenticatedProfileFetch(`${API}/api/profile/sync`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+      const data=await bounded(response.json(),5000);
+      if(!response.ok||!data.success||!data.user)throw new Error(data.error||"Profile service unavailable");
+      if(sessionRef.current!==session||auth.currentUser?.uid!==account.uid)return;
+      for(const key of Object.keys(patch)){if(JSON.stringify(session.pending[key])===JSON.stringify(patch[key]))delete session.pending[key];}
+      let remote=serverProfile(data.user,account);
+      if(session.legacy&&completeProfile(session.profile)&&!completeProfile(remote)){
+        // Recover matching old local progress only when the server has no completed profile.
+        session.pending={...profilePatch({},session.profile),...session.pending};
       }
-
-      if (firebaseUser && !firebaseUser.emailVerified) {
-        setAuthLoading(false);
-        setView("auth");
-        return;
-      }
-      if (firebaseUser) {
-        try {
-          const res = await authenticatedProfileFetch(`${API}/api/save-user`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              name: firebaseUser.displayName || firebaseUser.email.split('@')[0],
-              email: firebaseUser.email,
-              photo: firebaseUser.photoURL || "",
-              role: "student"
-            })
-          });
-          const data = await res.json();
-          if (data.success && data.user) {
-            const profileData = {
-              name: data.user.name,
-              email: data.user.email,
-              planType: "free",
-              ...(data.user.preferences || {})
-            };
-            localStorage.setItem("forge_user_profile", JSON.stringify(profileData));
-            setIsAuthenticated(true);
-            
-            if (data.user.onboardingCompleted) {
-              setUser(profileData);
-              setSelectedCareerPath(profileData.targetRole);
-              setView("app");
-            } else {
-              setUser(profileData);
-              setView("onboarding");
-            }
-          } else {
-            throw new Error("Invalid response");
-          }
-        } catch (err) {
-          console.error("Failed to fetch user from DB", err);
-          setIsAuthenticated(true);
-          const cached = localStorage.getItem("forge_user_profile");
-          const savedProfile = cached && JSON.parse(cached).email === firebaseUser.email ? cached : null;
-          
-          if (savedProfile && JSON.parse(savedProfile).targetRole) {
-            const parsed = JSON.parse(savedProfile);
-            setUser(parsed);
-            setSelectedCareerPath(parsed.targetRole);
-            setView("app");
-          } else {
-            setUser(savedProfile ? JSON.parse(savedProfile) : {
-              name: firebaseUser.displayName || firebaseUser.email.split('@')[0],
-              email: firebaseUser.email,
-              planType: "free"
-            });
-            setView("onboarding");
-          }
-        }
-
-        setAuthLoading(false);
-
-        if (window.location.pathname === "/login" || window.location.pathname === "/auth") {
-          navigate("/");
-        }
-      } else {
-        setIsAuthenticated(false);
-        setUser(null);
-        setSelectedCareerPath(null);
-        setView("auth");
-        setAuthLoading(false);
-      }
-    });
-
-    return () => unsubscribe();
-  }, [navigate]);
-
-  function handleAuthSuccess(profileData, hasCompletedOnboarding) {
-    setIsAuthenticated(true);
-    if (hasCompletedOnboarding) {
-      setUser(profileData);
-      setSelectedCareerPath(profileData.targetRole);
-      setView("app");
-    } else {
-      setUser(profileData); // Partial profile from auth
-      setView("onboarding");
-    }
+      session.legacy=false;
+      const merged={...remote,...session.pending,uid:account.uid,email:account.email};
+      showProfile(session,merged);const stored=cacheSession(session);
+      setSyncStatus(Object.keys(session.pending).length?"pending":stored?"saved":"cloud-only");
+    }catch(err){
+      if(sessionRef.current===session){setSyncStatus("offline");setAuthLoading(false);if(!session.profile){setSessionError("Your account is signed in, but the profile server is unavailable. Retry to restore your saved progress.");setView("restore");}}
+    }finally{session.busy=false;}
+  },[cacheSession,showProfile]);
+  const setUser=useCallback(update=>{
+    const session=sessionRef.current;
+    if(!session?.profile||auth.currentUser?.uid!==session.account.uid)return;
+    const next=typeof update==="function"?update(session.profile):update;
+    if(!next)return;
+    session.pending={...session.pending,...profilePatch(session.profile,next)};
+    session.profile={...next,uid:session.account.uid,email:session.account.email};
+    setUserState(session.profile);
+    setSyncStatus(cacheSession(session)?"pending":"unsaved");
+    syncProfile(session);
+  },[cacheSession,syncProfile]);
+  useEffect(()=>{
+    let active=true;
+    for(const key of ["forge_jwt","forgeUser","forge_industry_jwt"]){try{localStorage.removeItem(key);}catch{}}
+    const startup=setTimeout(()=>{if(active&&!sessionRef.current){setAuthLoading(false);setSessionError("Session check is taking longer than expected. Retry or sign in again.");}},8000);
+    const unsubscribe=onAuthStateChanged(auth,account=>{
+      if(!active)return;
+      clearTimeout(startup);
+      sessionRef.current=null;setUserState(null);setSelectedCareerPath(null);setIndustryUser(null);setSessionError("");setSyncStatus("idle");setPlan("free");
+      if(!account||!account.emailVerified){setAuthLoading(false);setView("auth");return;}
+      const localIndustry=readJSON(industryKey(account.uid));
+      if(localIndustry?.contactEmail===account.email){setIndustryUser(localIndustry);setView("industry-app");setAuthLoading(false);return;}
+      const cached=readProfile(account);
+      const session={account,profile:cached?.profile||null,pending:cached?.pending||{},legacy:!!cached?.legacy,busy:false};
+      sessionRef.current=session;
+      if(completeProfile(session.profile))showProfile(session,{...session.profile,uid:account.uid,email:account.email});
+      else{session.profile=null;setView("restore");setAuthLoading(false);}
+      syncProfile(session);
+    },()=>{if(active){setAuthLoading(false);setView("auth");setSessionError("Unable to restore Firebase session. Please sign in again.");}});
+    const retry=()=>syncProfile(sessionRef.current);
+    const timer=setInterval(()=>{const session=sessionRef.current;if(session&&(Object.keys(session.pending).length||!session.profile))retry();},12000);
+    window.addEventListener("online",retry);
+    return()=>{active=false;clearTimeout(startup);clearInterval(timer);window.removeEventListener("online",retry);unsubscribe();sessionRef.current=null;};
+  },[showProfile,syncProfile]);
+  function handleIndustryAuthSuccess(industryProfile){
+    const account=auth.currentUser;
+    if(!account?.emailVerified||industryProfile.contactEmail!==account.email)return;
+    sessionRef.current=null;setUserState(null);setSelectedCareerPath(null);
+    writeJSON(industryKey(account.uid),industryProfile);setIndustryUser(industryProfile);setView("industry-app");setAuthLoading(false);
   }
-
-  function handleIndustryAuthSuccess(industryProfile) {
-    setIndustryUser(industryProfile);
-    setView("industry-app");
+  function handleOnboardingComplete(data){
+    const session=sessionRef.current;
+    if(!session?.profile)return;
+    const next={...session.profile,...data,uid:session.account.uid,email:session.account.email};
+    setUser(next);setSelectedCareerPath(next.targetRole);setView("app");
   }
-
-  async function handleOnboardingComplete(data) {
-    const fullUser = {
-      ...user,
-      ...data,
-      xp: 0, streak: 0, lastActiveDate: new Date().toDateString(),
-      skillBadges: {}, quizScores: {}, projectScores: {},
-      dailyChallengeCompleted: null, completedChallenges: []
-    };
-    setUser(fullUser);
-    setSelectedCareerPath(fullUser.targetRole);
-    localStorage.setItem("forge_user_profile", JSON.stringify(fullUser));
-    setView("app");
-
-    try {
-      await authenticatedProfileFetch(`${API}/api/save-user`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: fullUser.name,
-          email: fullUser.email,
-          onboardingCompleted: true,
-          preferences: fullUser
-        })
-      });
-    } catch (e) {
-      console.error("Failed to save onboarding completion", e);
-    }
+  async function logout(){
+    const session=sessionRef.current;
+    if(session&&Object.keys(session.pending).length&&!cacheSession(session)){alert("Progress could not be saved locally. Retry sync before signing out.");return;}
+    try{await signOut(auth);sessionRef.current=null;setPlan("free");setUserState(null);setSelectedCareerPath(null);setView("auth");navigate("/");}catch{alert("Sign-out failed. Please retry.");}
   }
-
-  function logout() {
-    signOut(auth).then(() => {
-      localStorage.removeItem("forge_jwt");
-      localStorage.removeItem("forgeUser");
-      localStorage.removeItem("forge_user_profile");
-      setPlan("free");
-      setIsAuthenticated(false);
-      setUser(null);
-      setSelectedCareerPath(null);
-      setView("auth");
-      navigate("/");
-    });
-  }
-
-  function logoutIndustry() {
-    localStorage.removeItem("forge_industry_jwt");
-    localStorage.removeItem("forge_industry_profile");
-    setIndustryUser(null);
-    setView("auth");
+  async function logoutIndustry(){
+    const account=auth.currentUser;
+    if(account){try{localStorage.removeItem(industryKey(account.uid));}catch{}}
+    await logout();setIndustryUser(null);
   }
 
   if (authLoading) {
     return (
-      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--bg)", color: "var(--text)" }}>
+      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "#07070f", color: "#f0f0ff" }}><style>{GLOBAL_CSS}</style>
         <div className="spinner" style={{ marginRight: 12, borderTopColor: "var(--amber)" }} />
         <span style={{ fontSize: 16, fontWeight: 600, color: "var(--text2)" }}>Verifying Session...</span>
       </div>
@@ -3694,15 +3509,17 @@ export default function App() {
 
           {showUpgrade && <UpgradeModal onClose={() => setShowUpgrade(false)} onUpgrade={() => setPlan("pro")} />}
 
-          {view === "auth" && <PageAuth onAuthSuccess={handleAuthSuccess} onIndustryAuthSuccess={handleIndustryAuthSuccess} />}
+          {view === "auth" && <PageAuth onIndustryAuthSuccess={handleIndustryAuthSuccess} />}
 
+          {sessionError&&view==="auth"&&<div role="alert" style={{padding:16,color:"var(--amber)"}}>{sessionError} <button className="btn-ghost" onClick={()=>window.location.reload()}>Retry</button></div>}
+          {view==="restore"&&<div style={{position:"relative",zIndex:1,minHeight:"100vh",display:"grid",placeContent:"center",gap:16,padding:24,textAlign:"center"}}><h2>Restoring your profile</h2><p role="status" style={{color:"var(--text2)"}}>{sessionError||"Signed in. Connecting to your saved progress…"}</p><button className="btn-primary" disabled={syncStatus==="syncing"} onClick={()=>syncProfile(sessionRef.current)}>Retry profile sync</button><button className="btn-ghost" onClick={logout}>Sign out</button></div>}
           {view === "onboarding" && (
             <PageOnboarding onComplete={handleOnboardingComplete} prefill={{ prefillName: user?.name, prefillEmail: user?.email }} />
           )}
 
           {view === "app" && user && selectedCareerPath && (
             <>
-              <NavBar page={page} setPage={setPage} userName={user.name} plan={plan} onChat={() => setChatOpen(true)} onLogout={logout} />
+              <div role="status" style={{position:"relative",zIndex:2,padding:"6px 12px",textAlign:"center",fontSize:12,color:"var(--text2)"}}>{syncStatus==="saved"?"Progress synced":syncStatus==="cloud-only"?"Synced to cloud; browser storage unavailable":syncStatus==="syncing"?"Syncing progress…":syncStatus==="unsaved"?"Browser storage unavailable — keep this tab open until synced":syncStatus==="offline"?"Offline — recent progress kept on this device if storage is available":syncStatus==="pending"?"Progress saved on this device; sync pending":""} {(syncStatus==="offline"||syncStatus==="unsaved"||syncStatus==="pending")&&<button type="button" className="btn-ghost" style={{padding:"2px 8px",fontSize:12}} onClick={()=>syncProfile(sessionRef.current)}>Retry</button>}</div><NavBar page={page} setPage={setPage} userName={user.name} plan={plan} onChat={() => setChatOpen(true)} onLogout={logout} />
               {chatOpen && <ChatBot user={user} plan={plan} onClose={() => setChatOpen(false)} selectedCareerPath={selectedCareerPath} />}
               <div style={{ position: "relative", zIndex: 1 }}>
                 {page === "dashboard" && <PageDashboard user={user} plan={plan} onUpgrade={() => setShowUpgrade(true)} setPage={setPage} selectedCareerPath={selectedCareerPath} />}
